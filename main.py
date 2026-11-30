@@ -12,6 +12,8 @@ repository: it copies the shipped picture to the output path and verifies
 it against the competition gate before finishing.
 """
 
+import argparse
+import hashlib
 import os
 import shutil
 import struct
@@ -24,12 +26,28 @@ SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 OUTPUT = "/output/entry.png"
 
 
+def sha256_file(path):
+    """Return the SHA-256 hex digest of a file, read in chunks."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def jpeg_dimensions(path):
-    """Return (width, height) of a JPEG by parsing its SOF marker."""
+    """Return (width, height) of a JPEG by parsing its SOF marker.
+
+    Also rejects truncated files: a well-formed JPEG must end with the
+    EOI marker (0xFFD9); a missing EOI means the picture was cut short
+    and must not be submitted.
+    """
     with open(path, "rb") as f:
         data = f.read()
     if data[:2] != b"\xff\xd8":
         raise ValueError("not a JPEG file (missing SOI marker)")
+    if data[-2:] != b"\xff\xd9":
+        raise ValueError("truncated JPEG (missing EOI marker)")
     pos = 2
     while pos < len(data):
         if data[pos] != 0xFF:
@@ -46,7 +64,14 @@ def jpeg_dimensions(path):
     raise ValueError("no SOF marker found in JPEG")
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Write the showdown picture to the output path.")
+    parser.add_argument("--output", default=OUTPUT,
+                        help="where to write the picture "
+                             "(default: %(default)s)")
+    args = parser.parse_args(argv)
+    output = args.output
     if not os.path.isfile(SOURCE):
         print("missing shipped picture: %s" % SOURCE, file=sys.stderr)
         return 1
@@ -56,22 +81,33 @@ def main():
               file=sys.stderr)
         return 1
     width, height = jpeg_dimensions(SOURCE)
+    if width <= 0 or height <= 0:
+        print("picture has invalid dimensions: %dx%d" % (width, height),
+              file=sys.stderr)
+        return 1
     if width > MAX_DIMENSION or height > MAX_DIMENSION:
         print("picture too big: %dx%d > %dx%d"
               % (width, height, MAX_DIMENSION, MAX_DIMENSION),
               file=sys.stderr)
         return 1
-    os.makedirs("/output", exist_ok=True)
-    shutil.copyfile(SOURCE, OUTPUT)
-    out_size = os.path.getsize(OUTPUT)
-    # Re-verify the file actually written, not just the source we read.
-    out_width, out_height = jpeg_dimensions(OUTPUT)
+    out_dir = os.path.dirname(os.path.abspath(output))
+    os.makedirs(out_dir, exist_ok=True)
+    shutil.copyfile(SOURCE, output)
+    out_size = os.path.getsize(output)
+    # Re-verify the file actually written, not just the source we read:
+    # same bytes (SHA-256 match), same dimensions, still within the gate.
+    if sha256_file(SOURCE) != sha256_file(output):
+        print("written output differs from source (hash mismatch)",
+              file=sys.stderr)
+        return 1
+    out_width, out_height = jpeg_dimensions(output)
     if out_size > MAX_BYTES or out_width > MAX_DIMENSION \
             or out_height > MAX_DIMENSION:
         print("written output failed the gate", file=sys.stderr)
         return 1
-    print("wrote %s (%dx%d JPEG, %d bytes)" % (OUTPUT, out_width, out_height,
-                                               out_size))
+    aspect = out_width / out_height
+    print("wrote %s (%dx%d JPEG, %d bytes, aspect %.2f:1)"
+          % (output, out_width, out_height, out_size, aspect))
     return 0
 
 
